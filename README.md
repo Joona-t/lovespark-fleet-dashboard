@@ -210,4 +210,4 @@ python3 tools/check_layout.py http://127.0.0.1:8766/
 
 ## License
 
-[MIT](LICENSE). Free, no ads, no data collection: everything stays on your machines.
+[MITNC-1.0](LICENSE). Free, no ads, no data collection: everything stays on your machines.
