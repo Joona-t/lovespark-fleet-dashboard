@@ -16,8 +16,7 @@ We run local LLMs across a few Macs and a couple of NVIDIA boxes, and kept SSHin
 `top` and a temperature tool, one terminal per machine. We wanted one page that answers "which GPU has room for
 this model, and is anything running hot?" at a glance, from a phone, without installing an agent, a database and a
 Grafana stack on every machine. None of the tools we checked treated Macs as first-class machines next to Linux and Windows
-GPU boxes, so we built it: in a day, with [Claude Code](https://claude.com/claude-code) (Claude Fable 5.2 and Claude
-Opus 5.5). It is part of [LoveSpark](https://github.com/Joona-t), free and open-source tools for neurodivergent people.
+GPU boxes, so we built it: in a day, with AI. It is part of [LoveSpark](https://github.com/Joona-t), free and open-source tools for neurodivergent people.
 
 ## Features
 
@@ -149,9 +148,9 @@ Marked cells come from each project's own pages as of November 2026; "not docume
 that it is missing. Use Netdata or Grafana for long retention, many hosts or a team; use this for a handful of machines you own,
 Macs included, with nothing to install.
 
-## Build your own with Claude Code
+## Build your own with AI
 
-This is the prompt the first version came from. Paste it into [Claude Code](https://claude.com/claude-code):
+This is the prompt the first version came from. Paste it into your AI:
 
 ```
 Build me one live dashboard for every machine I own. Python standard library only, no dependencies.
