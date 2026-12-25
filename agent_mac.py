@@ -20,8 +20,8 @@ import subprocess
 import sys
 import time
 import urllib.request
-from ctypes import POINTER, addressof, byref, c_char_p, c_double, c_int, c_int32, c_int64, c_long, c_ubyte, c_uint32, \
-    c_uint64, c_ushort, c_void_p
+from ctypes import POINTER, addressof, byref, c_char_p, c_double, c_int, c_int32, c_int64, c_long, c_size_t, c_ubyte, \
+    c_uint, c_uint32, c_uint64, c_ushort, c_void_p
 
 CF = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
 IOK = ctypes.CDLL(ctypes.util.find_library("IOKit"))
@@ -41,12 +41,55 @@ CF.CFDictionaryGetValue.restype = c_void_p
 CF.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
 CF.CFNumberCreate.restype = c_void_p
 CF.CFNumberCreate.argtypes = [c_void_p, c_long, c_void_p]
+CF.CFNumberGetValue.restype = ctypes.c_bool
+CF.CFNumberGetValue.argtypes = [c_void_p, c_long, c_void_p]
+CF.CFBooleanGetValue.restype = ctypes.c_bool
+CF.CFBooleanGetValue.argtypes = [c_void_p]
+CF.CFGetTypeID.restype = ctypes.c_ulong
+CF.CFGetTypeID.argtypes = [c_void_p]
+CF.CFNumberGetTypeID.restype = ctypes.c_ulong
+CF.CFStringGetTypeID.restype = ctypes.c_ulong
+CF.CFBooleanGetTypeID.restype = ctypes.c_ulong
+CF.CFDictionaryGetTypeID.restype = ctypes.c_ulong
 CF.CFDictionaryCreate.restype = c_void_p
 CF.CFDictionaryCreate.argtypes = [c_void_p, POINTER(c_void_p), POINTER(c_void_p), c_long, c_void_p, c_void_p]
 
+IOK.IOServiceMatching.restype = c_void_p
+IOK.IOServiceMatching.argtypes = [c_char_p]
+IOK.IOServiceGetMatchingServices.restype = c_int
+IOK.IOServiceGetMatchingServices.argtypes = [c_uint32, c_void_p, POINTER(c_uint32)]
+IOK.IOIteratorNext.restype = c_uint32
+IOK.IOIteratorNext.argtypes = [c_uint32]
+IOK.IOObjectRelease.argtypes = [c_uint32]
+IOK.IORegistryEntryCreateCFProperties.restype = c_int
+IOK.IORegistryEntryCreateCFProperties.argtypes = [c_uint32, POINTER(c_void_p), c_void_p, c_uint32]
+IOK.IORegistryEntryCreateCFProperty.restype = c_void_p
+IOK.IORegistryEntryCreateCFProperty.argtypes = [c_uint32, c_void_p, c_void_p, c_uint32]
+
+_CF_NUMBER_TID = CF.CFNumberGetTypeID()
+_CF_STRING_TID = CF.CFStringGetTypeID()
+_CF_BOOL_TID = CF.CFBooleanGetTypeID()
+_CF_DICT_TID = CF.CFDictionaryGetTypeID()
+_CF_STRINGS = {}
+
 
 def cfstr(s):
-    return CF.CFStringCreateWithCString(None, s.encode(), UTF8)
+    ref = _CF_STRINGS.get(s)
+    if ref is None:
+        ref = CF.CFStringCreateWithCString(None, s.encode(), UTF8)
+        _CF_STRINGS[s] = ref
+    return ref
+
+
+def _cf_int(ref):
+    if not ref or CF.CFGetTypeID(ref) != _CF_NUMBER_TID:
+        return None
+    v = c_int64()
+    return v.value if CF.CFNumberGetValue(ref, 4, byref(v)) else None   # 4 = kCFNumberSInt64Type
+
+
+def _cf_bool(ref):
+    return bool(CF.CFBooleanGetValue(ref)) if ref and CF.CFGetTypeID(ref) == _CF_BOOL_TID else False
 
 
 def pystr(ref):
@@ -85,14 +128,21 @@ class Temps:
         match = CF.CFDictionaryCreate(None, keys, vals, 2,
                                       addressof(c_void_p.in_dll(CF, "kCFTypeDictionaryKeyCallBacks")),
                                       addressof(c_void_p.in_dll(CF, "kCFTypeDictionaryValueCallBacks")))
-        client = IOK.IOHIDEventSystemClientCreate(None)
-        IOK.IOHIDEventSystemClientSetMatching(client, match)
-        services = IOK.IOHIDEventSystemClientCopyServices(client)
+        self._client = IOK.IOHIDEventSystemClientCreate(None)
+        IOK.IOHIDEventSystemClientSetMatching(self._client, match)
+        self._services = IOK.IOHIDEventSystemClientCopyServices(self._client)
+        CF.CFRelease(match)
+        CF.CFRelease(vals[0])
+        CF.CFRelease(vals[1])
         product = cfstr("Product")
         self.sensors = []
-        for i in range(CF.CFArrayGetCount(services) if services else 0):
-            s = CF.CFArrayGetValueAtIndex(services, i)
-            self.sensors.append((pystr(IOK.IOHIDServiceClientCopyProperty(s, product)), s))
+        for i in range(CF.CFArrayGetCount(self._services) if self._services else 0):
+            s = CF.CFArrayGetValueAtIndex(self._services, i)
+            prop = IOK.IOHIDServiceClientCopyProperty(s, product)
+            name = pystr(prop)
+            if prop:
+                CF.CFRelease(prop)
+            self.sensors.append((name, s))
 
     def read(self):
         """{group: [values]} where group is the sensor name without its index, e.g. 'pACC MTR Temp Sensor'."""
@@ -241,11 +291,205 @@ class Energy:
         return out
 
 
-# ---------- CPU per core ----------
+# ---------- CPU per core + direct kernel/IOKit readers (zero subprocess per tick) ----------
 LIBC.mach_host_self.restype = c_uint32
 LIBC.host_processor_info.argtypes = [c_uint32, c_int, POINTER(c_uint32), POINTER(POINTER(c_int32)), POINTER(c_uint32)]
-LIBC.vm_deallocate.argtypes = [c_uint32, c_void_p, ctypes.c_size_t]
+LIBC.host_statistics64.argtypes = [c_uint32, c_int, c_void_p, POINTER(c_uint32)]
+LIBC.host_statistics64.restype = c_int
+LIBC.host_page_size.argtypes = [c_uint32, POINTER(c_uint32)]
+LIBC.host_page_size.restype = c_int
+LIBC.sysctlbyname.argtypes = [c_char_p, c_void_p, POINTER(c_size_t), c_void_p, c_size_t]
+LIBC.sysctlbyname.restype = c_int
+LIBC.sysctl.argtypes = [POINTER(c_int), c_uint, c_void_p, POINTER(c_size_t), c_void_p, c_size_t]
+LIBC.sysctl.restype = c_int
+LIBC.vm_deallocate.argtypes = [c_uint32, c_void_p, c_size_t]
 HOST = LIBC.mach_host_self()
+
+
+class _VMStat64(ctypes.Structure):
+    _fields_ = [
+        ("free_count", c_uint32), ("active_count", c_uint32), ("inactive_count", c_uint32),
+        ("wire_count", c_uint32), ("zero_fill_count", c_uint64), ("reactivations", c_uint64),
+        ("pageins", c_uint64), ("pageouts", c_uint64), ("faults", c_uint64), ("cow_faults", c_uint64),
+        ("lookups", c_uint64), ("hits", c_uint64), ("purges", c_uint64),
+        ("purgeable_count", c_uint32), ("speculative_count", c_uint32),
+        ("decompressions", c_uint64), ("compressions", c_uint64), ("swapins", c_uint64), ("swapouts", c_uint64),
+        ("compressor_page_count", c_uint32), ("throttled_count", c_uint32),
+        ("external_page_count", c_uint32), ("internal_page_count", c_uint32),
+        ("total_uncompressed_pages_in_compressor", c_uint64),
+    ]
+
+
+class _XswUsage(ctypes.Structure):
+    _fields_ = [
+        ("xsu_total", c_uint64), ("xsu_avail", c_uint64), ("xsu_used", c_uint64),
+        ("xsu_pagesize", c_uint32), ("xsu_encrypted", c_ubyte),
+    ]
+
+
+_PAGE_SIZE = c_uint32(0)
+if LIBC.host_page_size(HOST, byref(_PAGE_SIZE)) != 0 or not _PAGE_SIZE.value:
+    _PAGE_SIZE.value = 16384
+
+
+def read_vm_stat(total):
+    """Memory breakdown via host_statistics64(HOST_VM_INFO64); falls back to vm_stat subprocess."""
+    st = _VMStat64()
+    cnt = c_uint32(ctypes.sizeof(_VMStat64) // 4)
+    if LIBC.host_statistics64(HOST, 4, byref(st), byref(cnt)) != 0:   # 4 = HOST_VM_INFO64
+        return parse_vm_stat(sh("/usr/bin/vm_stat"), total)
+    page = _PAGE_SIZE.value
+    used = (st.internal_page_count - st.purgeable_count + st.wire_count + st.compressor_page_count) * page
+    return {"total": total, "used": max(0, min(used, total)), "wired": st.wire_count * page,
+            "compressed": st.compressor_page_count * page,
+            "cached": (st.external_page_count + st.purgeable_count) * page}
+
+
+def read_swap_pressure():
+    """Swap totals and VM pressure level via sysctlbyname; falls back to sysctl subprocess."""
+    sw = _XswUsage()
+    sz = c_size_t(ctypes.sizeof(sw))
+    rc_sw = LIBC.sysctlbyname(b"vm.swapusage", byref(sw), byref(sz), None, 0)
+    press = c_int32(0)
+    psz = c_size_t(ctypes.sizeof(press))
+    rc_pr = LIBC.sysctlbyname(b"kern.memorystatus_vm_pressure_level", byref(press), byref(psz), None, 0)
+    if rc_sw == 0 and rc_pr == 0:
+        return int(sw.xsu_total), int(sw.xsu_used), {1: "normal", 2: "warn", 4: "critical"}.get(press.value)
+    extra = sysctl("vm.swapusage", "kern.memorystatus_vm_pressure_level")
+    st_tot, st_used = parse_swap(extra[0] if extra else "")
+    return st_tot, st_used, {"1": "normal", "2": "warn", "4": "critical"}.get(extra[1].strip() if len(extra) > 1 else "")
+
+
+def read_gpu():
+    """Apple GPU utilisation & memory via IOKit IOAccelerator property lookup; falls back to ioreg."""
+    it = c_uint32()
+    if IOK.IOServiceGetMatchingServices(0, IOK.IOServiceMatching(b"IOAccelerator"), byref(it)) == 0:
+        try:
+            while True:
+                svc = IOK.IOIteratorNext(it)
+                if not svc:
+                    break
+                try:
+                    perf = IOK.IORegistryEntryCreateCFProperty(svc, cfstr("PerformanceStatistics"), None, 0)
+                    if perf:
+                        try:
+                            if CF.CFGetTypeID(perf) == _CF_DICT_TID:
+                                mref = IOK.IORegistryEntryCreateCFProperty(svc, cfstr("model"), None, 0)
+                                name = "Apple GPU"
+                                if mref:
+                                    try:
+                                        if CF.CFGetTypeID(mref) == _CF_STRING_TID:
+                                            name = pystr(mref) or "Apple GPU"
+                                    finally:
+                                        CF.CFRelease(mref)
+                                return {
+                                    "name": name,
+                                    "util": _cf_int(CF.CFDictionaryGetValue(perf, cfstr("Device Utilization %"))),
+                                    "renderer": _cf_int(CF.CFDictionaryGetValue(perf, cfstr("Renderer Utilization %"))),
+                                    "tiler": _cf_int(CF.CFDictionaryGetValue(perf, cfstr("Tiler Utilization %"))),
+                                    "mem_used": _cf_int(CF.CFDictionaryGetValue(perf, cfstr("In use system memory"))),
+                                    "mem_alloc": _cf_int(CF.CFDictionaryGetValue(perf, cfstr("Alloc system memory"))),
+                                }
+                        finally:
+                            CF.CFRelease(perf)
+                finally:
+                    IOK.IOObjectRelease(svc)
+        finally:
+            IOK.IOObjectRelease(it)
+    return parse_gpu(sh("/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"))
+
+
+def read_net():
+    """Total 64-bit (rx, tx) bytes across en* interfaces via sysctl IFMIB_IFDATA; falls back to netstat."""
+    mib_cnt = (c_int * 5)(4, 18, 0, 1, 1)  # CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_SYSTEM, IFMIB_IFCOUNT
+    cnt = c_int(0)
+    sz = c_size_t(4)
+    if LIBC.sysctl(mib_cnt, 5, byref(cnt), byref(sz), None, 0) != 0 or cnt.value <= 0:
+        return parse_netstat(sh("/usr/sbin/netstat", "-ibn"))
+    rx = tx = 0
+    buf = ctypes.create_string_buffer(256)
+    mib_row = (c_int * 6)(4, 18, 0, 2, 0, 1)  # IFMIB_IFDATA, idx, IFDATA_GENERAL
+    for idx in range(1, cnt.value + 1):
+        mib_row[4] = idx
+        s = c_size_t(256)
+        if LIBC.sysctl(mib_row, 6, buf, byref(s), None, 0) == 0 and s.value >= 132:
+            name = buf.raw[:16].split(b"\x00", 1)[0].decode("ascii", "ignore")
+            if name.startswith("en"):
+                ib, ob = struct.unpack_from("<QQ", buf.raw, 116)  # offsetof(ifmibdata, ifmd_data.ifi_ibytes/obytes)
+                rx += ib
+                tx += ob
+    return rx, tx
+
+
+def read_disk_io():
+    """Cumulative (read, write) bytes via IOKit IOBlockStorageDriver Statistics; falls back to ioreg."""
+    it = c_uint32()
+    if IOK.IOServiceGetMatchingServices(0, IOK.IOServiceMatching(b"IOBlockStorageDriver"), byref(it)) != 0:
+        return parse_disk_io(sh("/usr/sbin/ioreg", "-c", "IOBlockStorageDriver", "-r", "-w", "0", "-k", "Statistics"))
+    r_tot = w_tot = 0
+    try:
+        while True:
+            svc = IOK.IOIteratorNext(it)
+            if not svc:
+                break
+            try:
+                stats = IOK.IORegistryEntryCreateCFProperty(svc, cfstr("Statistics"), None, 0)
+                if stats:
+                    try:
+                        if CF.CFGetTypeID(stats) == _CF_DICT_TID:
+                            r = _cf_int(CF.CFDictionaryGetValue(stats, cfstr("Bytes (Read)")))
+                            w = _cf_int(CF.CFDictionaryGetValue(stats, cfstr("Bytes (Write)")))
+                            if r:
+                                r_tot += r
+                            if w:
+                                w_tot += w
+                    finally:
+                        CF.CFRelease(stats)
+            finally:
+                IOK.IOObjectRelease(svc)
+    finally:
+        IOK.IOObjectRelease(it)
+    return r_tot, w_tot
+
+
+def read_battery():
+    """Battery state via IOKit AppleSmartBattery (None on desktops with no battery); falls back to ioreg."""
+    it = c_uint32()
+    if IOK.IOServiceGetMatchingServices(0, IOK.IOServiceMatching(b"AppleSmartBattery"), byref(it)) != 0:
+        return parse_battery(sh("/usr/sbin/ioreg", "-r", "-n", "AppleSmartBattery", "-w", "0"))
+    try:
+        svc = IOK.IOIteratorNext(it)
+        if not svc:
+            return None
+        try:
+            props = c_void_p()
+            if IOK.IORegistryEntryCreateCFProperties(svc, byref(props), None, 0) == 0 and props.value:
+                try:
+                    cap = _cf_int(CF.CFDictionaryGetValue(props, cfstr("CurrentCapacity")))
+                    if cap is None:
+                        return None
+                    telem = CF.CFDictionaryGetValue(props, cfstr("PowerTelemetryData"))
+                    pin = sload = None
+                    if telem and CF.CFGetTypeID(telem) == _CF_DICT_TID:
+                        v_in = _cf_int(CF.CFDictionaryGetValue(telem, cfstr("SystemPowerIn")))
+                        v_ld = _cf_int(CF.CFDictionaryGetValue(telem, cfstr("SystemLoad")))
+                        pin = v_in / 1000.0 if v_in is not None else None
+                        sload = v_ld / 1000.0 if v_ld is not None else None
+                    return {
+                        "pct": cap,
+                        "charging": _cf_bool(CF.CFDictionaryGetValue(props, cfstr("IsCharging"))),
+                        "plugged": _cf_bool(CF.CFDictionaryGetValue(props, cfstr("ExternalConnected"))),
+                        "cycles": _cf_int(CF.CFDictionaryGetValue(props, cfstr("CycleCount"))),
+                        "power_in_w": pin,
+                        "load_w": sload,
+                    }
+                finally:
+                    CF.CFRelease(props)
+        finally:
+            IOK.IOObjectRelease(svc)
+    finally:
+        IOK.IOObjectRelease(it)
+    return None
 
 
 def cpu_ticks():
@@ -393,11 +637,9 @@ def main():
         cur_cpu = cpu_ticks()
         cores = cpu_util(prev_cpu, cur_cpu)
         prev_cpu = cur_cpu
-        mem = parse_vm_stat(sh("/usr/bin/vm_stat"), info["mem_total"])
-        extra = sysctl("vm.swapusage", "kern.memorystatus_vm_pressure_level")
-        mem["swap_total"], mem["swap_used"] = parse_swap(extra[0] if extra else "")
-        mem["pressure"] = {"1": "normal", "2": "warn", "4": "critical"}.get(extra[1].strip() if len(extra) > 1 else "")
-        gpu = parse_gpu(sh("/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"))
+        mem = read_vm_stat(info["mem_total"])
+        mem["swap_total"], mem["swap_used"], mem["pressure"] = read_swap_pressure()
+        gpu = read_gpu()
         if tick % 3 == 0:
             hid = temps.read()
         groups = collections.defaultdict(list, {k: list(v) for k, v in hid.items()})
@@ -408,12 +650,12 @@ def main():
         cpu_temp, gpu_temp, sensors = summarise_temps(groups)
         watts = energy.read()
         dt = max(1e-3, t0 - prev_t)
-        net = parse_netstat(sh("/usr/sbin/netstat", "-ibn"))
+        net = read_net()
         rate = lambda cur, prev, span: [max(0, round((c - p) / span)) for c, p in zip(cur, prev)] if prev else [None, None]
         net_rate = rate(net, prev_net, dt)
         prev_net, prev_t = net, t0
         if tick % 3 == 0:
-            io = parse_disk_io(sh("/usr/sbin/ioreg", "-c", "IOBlockStorageDriver", "-r", "-w", "0", "-k", "Statistics"))
+            io = read_disk_io()
             io_rate = rate(io, prev_io, max(1e-3, t0 - prev_io_t))
             prev_io, prev_io_t = io, t0
             top_cpu, top_mem = parse_ps(sh("/bin/ps", "-Aceo", "pid=,pcpu=,rss=,comm="))
@@ -421,7 +663,7 @@ def main():
             models = ollama_models()
         st = os.statvfs("/System/Volumes/Data")
         if has_battery is None or (has_battery and tick % 10 == 0):
-            battery = parse_battery(sh("/usr/sbin/ioreg", "-r", "-n", "AppleSmartBattery", "-w", "0"))
+            battery = read_battery()
             has_battery = battery is not None
         system_w = smc.read("PSTR")
         fans = [{"name": "fan %d" % i, "rpm": round(smc.read("F%dAc" % i) or 0),
