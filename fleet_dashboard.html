@@ -511,19 +511,27 @@ function embers(on){
   if (glyph.embers) return;
   const cv = $("embers"), cx = cv.getContext("2d"), still = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let w = 0, h = 0, run = true, raf = 0, last = 0; const ps = [];
+  const makeSprite = hot => {
+    const s = document.createElement("canvas"); s.width = s.height = 32;
+    const c = s.getContext("2d"), g = c.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, hot ? "rgba(255,214,140,1)" : "rgba(232,142,52,1)"); g.addColorStop(1, "rgba(217,100,30,0)");
+    c.fillStyle = g; c.fillRect(0, 0, 32, 32); return s;
+  };
+  const spHot = makeSprite(true), spWarm = makeSprite(false);
   const size = () => { const dpr = Math.min(2, devicePixelRatio || 1); w = innerWidth; h = innerHeight; cv.width = w * dpr; cv.height = h * dpr; cx.setTransform(dpr, 0, 0, dpr, 0, 0); };
   const spawn = (p, anyY) => Object.assign(p, {x: Math.random() * w, y: anyY ? Math.random() * h : h + 10, r: .6 + Math.random() * 1.9,
     vy: .18 + Math.random() * .55, sway: Math.random() * 6.28, hot: Math.random() < .35, a: .25 + Math.random() * .6});
   size(); addEventListener("resize", size); for (let i = 0; i < 46; i++) ps.push(spawn({}, true));
   const draw = () => { cx.clearRect(0, 0, w, h); cx.globalCompositeOperation = "lighter";
-    for (const p of ps) { const a = p.a * Math.min(1, p.y / (h * .35)), g = cx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r * 4);
-      g.addColorStop(0, p.hot ? `rgba(255,214,140,${a})` : `rgba(232,142,52,${a})`); g.addColorStop(1, "rgba(217,100,30,0)");
-      cx.fillStyle = g; cx.beginPath(); cx.arc(p.x, p.y, p.r * 4, 0, 6.283); cx.fill(); }
-    cx.globalCompositeOperation = "source-over"; };
-  const frame = t => { if (!run) return; raf = requestAnimationFrame(frame); if (t - last < 33) return; last = t;
+    for (const p of ps) { const a = p.a * Math.min(1, p.y / (h * .35)), d = p.r * 8;
+      cx.globalAlpha = Math.max(0, Math.min(1, a)); cx.drawImage(p.hot ? spHot : spWarm, p.x - p.r * 4, p.y - p.r * 4, d, d); }
+    cx.globalAlpha = 1; cx.globalCompositeOperation = "source-over"; };
+  const frame = t => { raf = 0; if (!run || document.hidden) return; raf = requestAnimationFrame(frame); if (t - last < 33) return; last = t;
     for (const p of ps) { p.y -= p.vy; p.sway += .02; p.x += Math.sin(p.sway) * .25; if (p.y < -12) spawn(p, false); } draw(); };
-  if (still) draw(); else raf = requestAnimationFrame(frame);
-  glyph.embers = {stop: () => { run = false; cancelAnimationFrame(raf); removeEventListener("resize", size); cx.clearRect(0, 0, w, h); }};
+  const onVis = () => { if (!run || still) return; if (document.hidden) { cancelAnimationFrame(raf); raf = 0; } else if (!raf) { last = 0; raf = requestAnimationFrame(frame); } };
+  document.addEventListener("visibilitychange", onVis);
+  if (still) draw(); else if (!document.hidden) raf = requestAnimationFrame(frame);
+  glyph.embers = {stop: () => { run = false; cancelAnimationFrame(raf); raf = 0; removeEventListener("resize", size); document.removeEventListener("visibilitychange", onVis); cx.clearRect(0, 0, w, h); }};
 }
 function glyphTitle(){
   const t = glyphTheme(); if (!t) return;
@@ -584,11 +592,14 @@ setTheme(savedTheme); setFont(savedFont); setWin(savedWin === "long" ? "long" : 
 let lastMsg = 0;
 const es = new EventSource("/events");
 es.onmessage = e => { lastMsg = Date.now() / 1000; onMessage(JSON.parse(e.data)); };
-setInterval(() => {
+const updateAge = () => {
+  if (document.hidden) return;
   const a = lastMsg ? Math.round(Date.now() / 1000 - lastMsg) : null;
   $("age").textContent = a == null ? "connecting…" : a > 30 ? `server silent for ${a}s` : `live · updated ${a}s ago`;
   $("dot").classList.toggle("stale", a == null || a > 30);
-}, 1000);
+};
+document.addEventListener("visibilitychange", updateAge);
+setInterval(updateAge, 1000);
 </script>
 </body>
 </html>

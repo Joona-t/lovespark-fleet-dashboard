@@ -523,6 +523,59 @@ class Server(unittest.TestCase):
     def test_windows_agent_is_ascii(self):                           # it travels through the console code page
         (HERE / "agent_win.ps1").read_bytes().decode("ascii")
 
+    def test_tail_slices_deque_without_full_copy_semantics_regression(self):
+        import collections
+        dq = collections.deque(range(100), maxlen=100)
+        self.assertEqual(fd._tail(dq, 0), [])
+        self.assertEqual(fd._tail(dq, -3), [])
+        self.assertEqual(fd._tail(dq, 1), [99])
+        self.assertEqual(fd._tail(dq, 5), [95, 96, 97, 98, 99])
+        self.assertEqual(fd._tail(dq, 500), list(range(100)))
+
+    def test_fleet_caches_states_and_alerts_per_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = fd.Fleet([{"id": "box", "label": "GPU box", "kind": "win", "ssh": "box"}], d)
+            f.ingest("box", sample())
+            with mock.patch.object(fd, "alerts", wraps=fd.alerts) as spy:
+                s1 = f.snapshot()
+                s2 = f.snapshot()
+                self.assertEqual(spy.call_count, 1)
+                self.assertEqual(s1["alerts"], s2["alerts"])
+                f.ingest("box", sample(gpus=[gpu(temp=91)]))
+                s3 = f.snapshot()
+                self.assertEqual(spy.call_count, 2)
+                self.assertEqual(s3["alerts"][0]["level"], "crit")
+
+    def test_dashboard_html_pauses_embers_and_age_timer_when_hidden(self):
+        html = (HERE / "fleet_dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("makeSprite", html)
+        self.assertIn("document.hidden", html)
+        self.assertIn("visibilitychange", html)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ctypes collectors only run on Darwin")
+    def test_mac_ctypes_collectors_match_schema_and_types(self):
+        info = mac.static_info()
+        m = mac.read_vm_stat(info["mem_total"])
+        self.assertGreater(m["used"], 0)
+        self.assertLessEqual(m["used"], info["mem_total"])
+        st, su, pr = mac.read_swap_pressure()
+        self.assertGreaterEqual(st, 0)
+        self.assertGreaterEqual(su, 0)
+        self.assertIn(pr, ("normal", "warn", "critical", None))
+        g = mac.read_gpu()
+        self.assertIsInstance(g["name"], str)
+        self.assertTrue(len(g["name"]) > 0)
+        rx, tx = mac.read_net()
+        self.assertGreaterEqual(rx, 0)
+        self.assertGreaterEqual(tx, 0)
+        r_io, w_io = mac.read_disk_io()
+        self.assertGreaterEqual(r_io, 0)
+        self.assertGreaterEqual(w_io, 0)
+        # Parity check against netstat -ibn (exact 64-bit counter source; allow live traffic delta)
+        n_rx, n_tx = mac.parse_netstat(mac.sh("/usr/sbin/netstat", "-ibn"))
+        self.assertLess(abs(rx - n_rx), 50 * 2 ** 20)
+        self.assertLess(abs(tx - n_tx), 50 * 2 ** 20)
+
 
 if __name__ == "__main__":
     unittest.main()

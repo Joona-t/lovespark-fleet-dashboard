@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import collections
 import ipaddress
+import itertools
 import json
 import math
 import re
@@ -359,11 +360,24 @@ def load_history(directory, now, devices):
     return {d: sorted(rows, key=lambda r: r["t"])[-LONG_POINTS:] for d, rows in out.items()}
 
 
+def _tail(dq, n):
+    """Last `n` items of a deque without copying the full deque when `n` is small or zero."""
+    if n <= 0:
+        return []
+    size = len(dq)
+    if n >= size:
+        return list(dq)
+    return list(itertools.islice(dq, size - n, size))
+
+
 # ---------- state ----------
 class Fleet:
     def __init__(self, devices, history_dir):
         self.cond = threading.Condition()
         self.version = 0
+        self._cached_ver = -1
+        self._cached_states = []
+        self._cached_alerts = []
         self.history_dir = Path(history_dir)
         self.history_dir.mkdir(parents=True, exist_ok=True)
         old = load_history(self.history_dir, time.time(), [d["id"] for d in devices])
@@ -434,10 +448,18 @@ class Fleet:
         return {"id": dev_id, "label": d["cfg"]["label"], "kind": d["kind"], "online": d["online"],
                 "seen": d["seen"], "error": d["error"], "connects": d["connects"], "sample": d["sample"]}
 
+    def _states_and_alerts(self):
+        """Return (states, alerts) cached for the current version (caller holds self.cond)."""
+        if self._cached_ver != self.version:
+            self._cached_states = [self.state(i) for i in self.dev]
+            self._cached_alerts = alerts(self._cached_states)
+            self._cached_ver = self.version
+        return self._cached_states, self._cached_alerts
+
     def snapshot(self):
         with self.cond:
-            states = [self.state(i) for i in self.dev]
-            return {"t": time.time(), "interval": INTERVAL, "devices": states, "alerts": alerts(states)}
+            states, al = self._states_and_alerts()
+            return {"t": time.time(), "interval": INTERVAL, "devices": states, "alerts": al}
 
 
 def take(fleet, dev_id, line):
@@ -577,16 +599,16 @@ def make_handler(fleet, names):
                     with fleet.cond:
                         fleet.cond.wait_for(lambda: fleet.version != seen, timeout=20)
                         seen = fleet.version
-                        states = [fleet.state(i) for i in fleet.dev]
-                        msg = {"t": time.time(), "interval": INTERVAL, "devices": states, "alerts": alerts(states),
+                        states, al = fleet._states_and_alerts()
+                        msg = {"t": time.time(), "interval": INTERVAL, "devices": states, "alerts": al,
                                "init": sent is None, "live": {}, "long": {}}
                         for i, d in fleet.dev.items():
                             nl, ng = (0, 0) if sent is None else sent[i]
                             if sent is None:
                                 msg["live"][i], msg["long"][i] = list(d["live"]), list(d["long"])
                             else:
-                                msg["live"][i] = list(d["live"])[len(d["live"]) - min(len(d["live"]), d["n_live"] - nl):]
-                                msg["long"][i] = list(d["long"])[len(d["long"]) - min(len(d["long"]), d["n_long"] - ng):]
+                                msg["live"][i] = _tail(d["live"], d["n_live"] - nl)
+                                msg["long"][i] = _tail(d["long"], d["n_long"] - ng)
                         sent = {i: (d["n_live"], d["n_long"]) for i, d in fleet.dev.items()}
                     self.wfile.write(f"data: {json.dumps(msg, separators=(',', ':'))}\n\n".encode())
                     self.wfile.flush()
